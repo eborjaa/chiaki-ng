@@ -71,9 +71,9 @@ class IO
     AVBufferRef *hw_device_ctx = nullptr;
 		int screen_width = 1280;
 		int screen_height = 720;
-		const AVCodec *codec;
-		AVCodecContext *codec_context;
-		AVFrame **frames;
+		const AVCodec *codec = nullptr;
+		AVCodecContext *codec_context = nullptr;
+		AVFrame **frames = nullptr;
 		uintptr_t origin_ptr[MAX_FRAME_COUNT][MAX_NV12_PLANE_COUNT];
 		// Frame queue. The decoder fills a buffer from free_frames and publishes
 		// it; the draw thread takes the newest published one and only recycles
@@ -91,7 +91,7 @@ class IO
 		int AcquireFrame();   // decoder thread; -1 if no buffer is free
 		void PublishFrame(int idx); // decoder thread
 		int TakeNextFrame();  // draw thread; -1 when nothing new arrived
-		AVFrame *tmp_frame;
+		AVFrame *tmp_frame = nullptr;
 		SDL_AudioDeviceID sdl_audio_device_id = 0;
 		SDL_Event sdl_event;
 		SDL_Joystick *sdl_joystick_ptr[SDL_JOYSTICK_COUNT] = {0};
@@ -101,13 +101,13 @@ class IO
 		HidSixAxisSensorHandle sixaxis_handles[4];
 		HidVibrationDeviceHandle vibration_handles[2][2];
 #endif
-		GLuint vao;
-		GLuint vbo;
-		GLuint tex[PLANES_COUNT];
-		GLuint pbo[PLANES_COUNT];
-		GLuint vert;
-		GLuint frag;
-		GLuint prog;
+		GLuint vao = 0;
+		GLuint vbo = 0;
+		GLuint tex[PLANES_COUNT] = {};
+		GLuint pbo[PLANES_COUNT] = {};
+		GLuint vert = 0;
+		GLuint frag = 0;
+		GLuint prog = 0;
 		bool InitOpenGl();
 		bool InitOpenGlTextures();
 		bool InitOpenGlTX1Textures();
@@ -142,6 +142,9 @@ class IO
 		bool InitVideo(int video_width, int video_height, int screen_width, int screen_height);
 		bool InitAVCodec(bool is_PS5);
 		bool FreeVideo();
+		// UI thread, GL context current: frees the previous session's decoder,
+		// frames and GL objects before a new session allocates them again
+		void ReleaseSessionVideo();
 		bool InitController();
 		bool FreeController();
 		bool MainLoop();

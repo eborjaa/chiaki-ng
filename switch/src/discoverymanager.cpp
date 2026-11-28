@@ -20,8 +20,10 @@ static void Discovery(ChiakiDiscoveryHost *discovered_hosts, size_t hosts_count,
 {
 	DiscoveryManager *dm = (DiscoveryManager *)user;
 	// the service reports the full list of consoles currently answering;
-	// anything missing is no longer on this network (e.g. we left home)
-	dm->MarkAllUndiscovered();
+	// anything missing is no longer on this network (e.g. we left home).
+	// Only hosts that are really gone are marked: clearing everything first
+	// made a console briefly "not discovered" on every ping.
+	dm->MarkMissingUndiscovered(discovered_hosts, hosts_count);
 	for(size_t i = 0; i < hosts_count; i++)
 	{
 		dm->DiscoveryCB(discovered_hosts + i);
@@ -33,12 +35,23 @@ static size_t WriteCallback(void *contents, size_t size, size_t nmemb, std::stri
     return size * nmemb;
 }
 
-void DiscoveryManager::MarkAllUndiscovered()
+void DiscoveryManager::MarkMissingUndiscovered(ChiakiDiscoveryHost *discovered_hosts, size_t hosts_count)
 {
 	std::map<std::string, Host> *hosts = this->settings->GetHostsMap();
 	for(auto it = hosts->begin(); it != hosts->end(); it++)
 	{
-		it->second.discovered = false;
+		bool present = false;
+		for(size_t i = 0; i < hosts_count; i++)
+		{
+			if(discovered_hosts[i].host_name && it->first == discovered_hosts[i].host_name)
+			{
+				present = true;
+				break;
+			}
+		}
+		if(present)
+			continue;
+		it->second.SetDiscovered(false);
 		it->second.state = CHIAKI_DISCOVERY_HOST_STATE_UNKNOWN;
 	}
 }
@@ -209,7 +222,7 @@ void DiscoveryManager::DiscoveryCB(ChiakiDiscoveryHost *discovered_host)
 	CHIAKI_LOGI(this->log, "State:                             %s", chiaki_discovery_host_state_string(discovered_host->state));
 
 	host->state = discovered_host->state;
-	host->discovered = true;
+	host->SetDiscovered(true);
 
 	// add host ptr to list
 	if(discovered_host->system_version && discovered_host->device_discovery_protocol_version)
@@ -229,7 +242,7 @@ void DiscoveryManager::DiscoveryCB(ChiakiDiscoveryHost *discovered_host)
 	if(discovered_host->host_addr)
 	{
 		// never overwrite the user's configured address (e.g. a DDNS name)
-		host->discovered_addr = discovered_host->host_addr;
+		host->SetDiscovered(true, discovered_host->host_addr);
 		CHIAKI_LOGI(this->log, "Host Addr:                         %s", discovered_host->host_addr);
 	}
 

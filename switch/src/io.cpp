@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -132,6 +133,14 @@ int IO::TakeNextFrame()
 	std::lock_guard<std::mutex> lock(this->frame_mtx);
 	if(this->ready_count == 0)
 		return -1;
+	// show the newest frame; anything older that is still queued is stale
+	// (showing it would add a frame of latency for the rest of the session)
+	while(this->ready_count > 1)
+	{
+		this->free_frames[this->free_count++] = this->ready_frames[this->ready_head];
+		this->ready_head = (this->ready_head + 1) % MAX_FRAME_COUNT;
+		this->ready_count--;
+	}
 	int idx = this->ready_frames[this->ready_head];
 	this->ready_head = (this->ready_head + 1) % MAX_FRAME_COUNT;
 	this->ready_count--;
@@ -565,6 +574,32 @@ bool IO::InitVideo(int video_width, int video_height, int screen_width, int scre
 	return true;
 }
 
+void IO::ReleaseSessionVideo()
+{
+	FreeVideo();
+	// shaders are already deleted right after linking (InitOpenGlShader)
+	if(this->prog)
+	{
+		glDeleteProgram(this->prog);
+		this->prog = 0;
+	}
+	if(this->vao)
+	{
+		glDeleteVertexArrays(1, &this->vao);
+		this->vao = 0;
+	}
+	if(this->vbo)
+	{
+		glDeleteBuffers(1, &this->vbo);
+		this->vbo = 0;
+	}
+	// zero names are ignored by glDelete*
+	glDeleteTextures(PLANES_COUNT, this->tex);
+	glDeleteBuffers(PLANES_COUNT, this->pbo);
+	memset(this->tex, 0, sizeof(this->tex));
+	memset(this->pbo, 0, sizeof(this->pbo));
+}
+
 bool IO::FreeVideo()
 {
 	bool ret = true;
@@ -584,6 +619,7 @@ bool IO::FreeVideo()
 			}
 		}
 		free(this->frames); // allocted via malloc
+		this->frames = nullptr;
 	}
 
 	if(this->tmp_frame)
@@ -1322,8 +1358,8 @@ inline void IO::OpenGlDraw()
 	uint64_t t_draw = NowUs();
 	glClear(GL_COLOR_BUFFER_BIT);
 
-	// take at most one new frame per refresh: bursts are shown one per vblank
-	// instead of being overwritten before they are ever visible
+	// take the newest decoded frame: after a network burst older frames are
+	// skipped instead of queueing up and adding latency for the whole session
 	int frame_idx = this->TakeNextFrame();
 	bool upload = isFirst || frame_idx >= 0;
 	if (upload) {

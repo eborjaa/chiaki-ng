@@ -5,6 +5,7 @@
 
 #include <netinet/in.h>
 #include <map>
+#include <mutex>
 #include <string>
 
 #include <chiaki/controller.h>
@@ -71,8 +72,11 @@ class Host
 		std::string host_id;
 		// address the user configured ("Remote IP/name"); the only one persisted
 		std::string host_addr;
-		// LAN address from discovery; only valid while discovered is true
+		// LAN address from discovery; only valid while discovered is true.
+		// discovered/discovered_addr are written by the discovery thread and read
+		// by the UI and connect threads: always go through discovery_mutex.
 		std::string discovered_addr;
+		static std::mutex discovery_mutex;
 		// address used by the current session/registration (keeps c_str() alive)
 		std::string session_addr;
 		std::string ap_ssid;
@@ -131,6 +135,8 @@ class Host
 		void SetReadControllerCallback(std::function<void(ChiakiControllerState *, std::map<uint32_t, int8_t> *)> io_read_controller_cb);
 		bool IsRegistered();
 		bool IsDiscovered();
+		// discovery thread: addr == nullptr keeps the previous LAN address
+		void SetDiscovered(bool discovered, const char *addr = nullptr);
 		bool IsReady();
 		bool HasRPkey();
 		bool IsPS5();

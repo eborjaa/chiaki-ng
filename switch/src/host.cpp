@@ -5,6 +5,8 @@
 #include <chiaki/base64.h>
 
 #include "host.h"
+
+std::mutex Host::discovery_mutex;
 #include "io.h"
 
 static void InitAudioCB(unsigned int channels, unsigned int rate, void *user)
@@ -156,7 +158,7 @@ int Host::InitSession(IO *user)
 
 	this->session_addr = this->GetConnectAddr();
 	CHIAKI_LOGI(this->log, "Session target: %s (%s)", this->session_addr.c_str(),
-		(this->discovered && !this->discovered_addr.empty()) ? "local network" : "configured address");
+		this->IsDiscovered() ? "local network" : "configured address");
 	chiaki_connect_info.host = this->session_addr.c_str();
 	chiaki_connect_info.video_profile = this->video_profile;
 	chiaki_connect_info.video_profile_auto_downgrade = true;
@@ -174,6 +176,9 @@ int Host::InitSession(IO *user)
 
 	chiaki_connect_info.ps5 = this->IsPS5();
 
+	// every attempt (and every retry) allocates decoder, frames and GL objects
+	// again: free the previous attempt's first
+	user->ReleaseSessionVideo();
 	if(!user->InitAVCodec(this->IsPS5()))
 	{
 		throw Exception("Failed to initiate libav codec");
@@ -218,6 +223,10 @@ int Host::FiniSession()
 
 void Host::StopSession()
 {
+	// never initialised, or already finished: nothing to stop (the session's
+	// mutex and stop pipe don't exist then)
+	if(!this->session_init)
+		return;
 	chiaki_session_stop(&this->session);
 }
 
@@ -362,6 +371,7 @@ std::string Host::GetHostAddr()
 
 std::string Host::GetConnectAddr()
 {
+	std::lock_guard<std::mutex> lock(discovery_mutex);
 	if(this->discovered && !this->discovered_addr.empty())
 		return this->discovered_addr;
 	if(!this->host_addr.empty())
@@ -431,7 +441,16 @@ bool Host::IsRegistered()
 
 bool Host::IsDiscovered()
 {
-	return this->discovered;
+	std::lock_guard<std::mutex> lock(discovery_mutex);
+	return this->discovered && !this->discovered_addr.empty();
+}
+
+void Host::SetDiscovered(bool discovered, const char *addr)
+{
+	std::lock_guard<std::mutex> lock(discovery_mutex);
+	this->discovered = discovered;
+	if(addr)
+		this->discovered_addr = addr;
 }
 
 bool Host::IsReady()

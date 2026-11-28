@@ -524,6 +524,11 @@ void HostInterface::Tick()
 			this->show_countdown = false;
 			this->watch_start_ms = 0;
 			CloseConnectingDialog([this]() {
+				// the session may have dropped while the dialog faded out; its
+				// Disconnected message is already on the way, don't open a stream
+				// view for a session that no longer exists
+				if(this->conn_state != ConnState::Streaming)
+					return;
 				// https://github.com/natinusala/borealis/issues/59
 				// disable 60 fps limit
 				brls::Application::setMaximumFPS(0);
@@ -549,7 +554,9 @@ void HostInterface::Watchdog(uint64_t now)
 	uint64_t last_video = IO::LastVideoMs();
 	if(last_video < this->watch_start_ms)
 		last_video = this->watch_start_ms; // grace period from stream start
-	bool stalled = now - last_video > STALL_TIMEOUT_MS;
+	// last_video comes from the decoder thread's own clock read and can be a
+	// millisecond newer than `now`; unsigned subtraction would wrap around
+	bool stalled = last_video < now && now - last_video > STALL_TIMEOUT_MS;
 
 	bool net_down = false;
 	if(now - this->last_net_check_ms >= 1000)
@@ -807,6 +814,10 @@ void HostInterface::Disconnect(std::function<void()> then)
 		brls::Application::popView();
 	}
 	this->host->FiniSession();
+	// stream view never shown (dropped right after connecting): still deliver
+	// the continuation, e.g. the Disconnected message
+	if(then)
+		then();
 }
 
 void HostInterface::Stream()
