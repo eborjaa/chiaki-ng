@@ -34,8 +34,13 @@ Reproducible: False
 #include <iostream>
 #endif
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <map>
+#include <thread>
+#include <vector>
 
 extern "C"
 {
@@ -124,6 +129,25 @@ class IO
 		bool ReadGameKeys(SDL_Event *event, ChiakiControllerState *state);
 		bool ReadGameTouchScreen(ChiakiControllerState *state, std::map<uint32_t, int8_t> *finger_id_touch_id);
 		bool ReadGameSixAxis(ChiakiControllerState *state);
+
+		// Decoding runs on its own thread. chiaki calls VideoCB from the thread
+		// that also reads the network socket; decoding there (~12 ms per 1080p
+		// frame) left the socket unread long enough for bursts to overflow it.
+		struct DecodeJob
+		{
+			std::vector<uint8_t> data;
+			int32_t frames_lost;
+			bool recovered;
+		};
+		static const size_t DECODE_QUEUE_MAX = 8;
+		std::thread decode_thread;
+		std::mutex decode_mtx;
+		std::condition_variable decode_cv;
+		std::deque<DecodeJob> decode_queue;
+		bool decode_stop = false;
+		std::atomic<bool> decode_failed{false};
+		void DecodeThreadFunc();
+		bool DecodeFrame(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered);
 	public:
 		// singleton configuration
 		IO(const IO&) = delete;
@@ -145,6 +169,9 @@ class IO
 		// UI thread, GL context current: frees the previous session's decoder,
 		// frames and GL objects before a new session allocates them again
 		void ReleaseSessionVideo();
+		// start after InitVideo; stop once the session can no longer call VideoCB
+		void StartDecoder();
+		void StopDecoder();
 		bool InitController();
 		bool FreeController();
 		bool MainLoop();

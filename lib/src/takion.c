@@ -174,6 +174,20 @@ typedef struct chiaki_takion_postponed_packet_t
 } ChiakiTakionPostponedPacket;
 
 static void *takion_thread_func(void *user);
+
+// Socket receive buffer. a_rwnd (100 KB) is what we advertise to the console,
+// but on the Switch the socket already gets 256 KB (udp_rx_buf_size in
+// main.cpp) and shrinking it to a_rwnd made 1080p keyframe bursts overflow
+// while a frame was being decoded, which shows up as lost packets.
+static int takion_rcvbuf_size(ChiakiTakion *takion)
+{
+#ifdef __SWITCH__
+	const int switch_min = 0x40000;
+	return (int)takion->a_rwnd > switch_min ? (int)takion->a_rwnd : switch_min;
+#else
+	return (int)takion->a_rwnd;
+#endif
+}
 static void takion_handle_packet(ChiakiTakion *takion, uint8_t *buf, size_t buf_size);
 static ChiakiErrorCode takion_handle_packet_mac(ChiakiTakion *takion, uint8_t base_type, uint8_t *buf, size_t buf_size);
 static void takion_handle_packet_message(ChiakiTakion *takion, uint8_t *buf, size_t buf_size);
@@ -261,7 +275,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			CHIAKI_LOGE(takion->log, "Takion had problem reading extra messages from socket using PSN Connection with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
 			goto error_sock;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
+		const int rcvbuf_val = takion_rcvbuf_size(takion);
 		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
 		if(r < 0)
 		{
@@ -349,7 +363,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_pipe;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
+		const int rcvbuf_val = takion_rcvbuf_size(takion);
 		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
 		if(r < 0)
 		{

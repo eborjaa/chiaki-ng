@@ -187,6 +187,7 @@ int Host::InitSession(IO *user)
 	{
 		throw Exception("Failed to initiate video");
 	}
+	user->StartDecoder();
 
 	memcpy(chiaki_connect_info.regist_key, this->rp_regist_key, sizeof(chiaki_connect_info.regist_key));
 	memcpy(chiaki_connect_info.morning, this->rp_key, sizeof(chiaki_connect_info.morning));
@@ -215,6 +216,8 @@ int Host::FiniSession()
 	{
 		this->session_init = false;
 		chiaki_session_join(&this->session);
+		// no more VideoCB calls after the join
+		IO::GetInstance()->StopDecoder();
 		chiaki_session_fini(&this->session);
 		chiaki_opus_decoder_fini(&this->opus_decoder);
 	}
@@ -236,6 +239,7 @@ void Host::StartSession()
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(this->log, "chiaki_session_start failed: %s", chiaki_error_string(err));
+		IO::GetInstance()->StopDecoder();
 		chiaki_session_fini(&this->session);
 		chiaki_opus_decoder_fini(&this->opus_decoder);
 		this->session_init = false;

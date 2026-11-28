@@ -258,6 +258,7 @@ IO::~IO()
 	{
 		SDL_CloseAudioDevice(this->sdl_audio_device_id);
 	}
+	StopDecoder();
 	FreeVideo();
 }
 
@@ -346,9 +347,84 @@ void IO::DumpProgramError(GLuint prog, const char *func, const char *file, int l
 	}
 #endif
 
+// chiaki's network thread: hand the frame to the decode thread and return
 bool IO::VideoCB(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
-	// callback function to decode video buffer
+	if(!this->decode_thread.joinable())
+		return DecodeFrame(buf, buf_size, frames_lost, frame_recovered);
+
+	// a frame the decoder rejected: report it so chiaki doesn't use it as a
+	// reference and asks the console for recovery
+	if(this->decode_failed.exchange(false))
+		return false;
+
+	DecodeJob job;
+	// ffmpeg reads up to AV_INPUT_BUFFER_PADDING_SIZE past the end
+	job.data.resize(buf_size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+	memcpy(job.data.data(), buf, buf_size);
+	job.data.resize(buf_size);
+	job.frames_lost = frames_lost;
+	job.recovered = frame_recovered;
+
+	std::unique_lock<std::mutex> lock(this->decode_mtx);
+	// decoding is faster than real time, so this only waits if the decoder is
+	// stuck; frames are never dropped here (later ones reference them)
+	this->decode_cv.wait(lock, [this] {
+		return this->decode_stop || this->decode_queue.size() < DECODE_QUEUE_MAX; });
+	if(this->decode_stop)
+		return true;
+	this->decode_queue.push_back(std::move(job));
+	lock.unlock();
+	this->decode_cv.notify_all();
+	return true;
+}
+
+void IO::DecodeThreadFunc()
+{
+	while(true)
+	{
+		DecodeJob job;
+		{
+			std::unique_lock<std::mutex> lock(this->decode_mtx);
+			this->decode_cv.wait(lock, [this] { return this->decode_stop || !this->decode_queue.empty(); });
+			if(this->decode_stop)
+				return;
+			job = std::move(this->decode_queue.front());
+			this->decode_queue.pop_front();
+		}
+		this->decode_cv.notify_all();
+		if(!DecodeFrame(job.data.data(), job.data.size(), job.frames_lost, job.recovered))
+			this->decode_failed = true;
+	}
+}
+
+void IO::StartDecoder()
+{
+	StopDecoder();
+	{
+		std::lock_guard<std::mutex> lock(this->decode_mtx);
+		this->decode_stop = false;
+		this->decode_queue.clear();
+	}
+	this->decode_failed = false;
+	this->decode_thread = std::thread(&IO::DecodeThreadFunc, this);
+}
+
+void IO::StopDecoder()
+{
+	if(!this->decode_thread.joinable())
+		return;
+	{
+		std::lock_guard<std::mutex> lock(this->decode_mtx);
+		this->decode_stop = true;
+		this->decode_queue.clear();
+	}
+	this->decode_cv.notify_all();
+	this->decode_thread.join();
+}
+
+bool IO::DecodeFrame(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered)
+{
 	uint64_t t_start = NowUs();
 	uint64_t t_decoded = 0, t_end = 0;
 
@@ -576,6 +652,7 @@ bool IO::InitVideo(int video_width, int video_height, int screen_width, int scre
 
 void IO::ReleaseSessionVideo()
 {
+	StopDecoder();
 	FreeVideo();
 	// shaders are already deleted right after linking (InitOpenGlShader)
 	if(this->prog)
