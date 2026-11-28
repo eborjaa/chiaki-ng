@@ -92,6 +92,9 @@ class IO
 		int ready_head = 0;
 		int ready_count = 0;
 		int display_frame = -1;
+		// consecutive draws that found more than one frame waiting
+		int backlog_draws = 0;
+		static const int BACKLOG_DRAWS_MAX = 30; // ~0.5 s at 60 Hz
 		void ResetFrameQueue();
 		int AcquireFrame();   // decoder thread; -1 if no buffer is free
 		void PublishFrame(int idx); // decoder thread

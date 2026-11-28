@@ -98,6 +98,7 @@ void IO::ResetFrameQueue()
 	this->ready_head = 0;
 	this->ready_count = 0;
 	this->display_frame = -1;
+	this->backlog_draws = 0;
 }
 
 // Decoder thread: grab a buffer to decode into.
@@ -125,7 +126,7 @@ void IO::PublishFrame(int idx)
 	this->ready_count++;
 }
 
-// Draw thread: newest frame waiting to be shown, or -1 if none. The buffer
+// Draw thread: next frame to show, or -1 if none. The buffer
 // previously on screen goes back to the free list only now, so the decoder can
 // never write into a frame that is still being uploaded.
 int IO::TakeNextFrame()
@@ -133,13 +134,23 @@ int IO::TakeNextFrame()
 	std::lock_guard<std::mutex> lock(this->frame_mtx);
 	if(this->ready_count == 0)
 		return -1;
-	// show the newest frame; anything older that is still queued is stale
-	// (showing it would add a frame of latency for the rest of the session)
-	while(this->ready_count > 1)
+	// Frames finish decoding in pairs now and then (network jitter), so show
+	// them in order: skipping one is a visible stutter. Only when a frame has
+	// been waiting behind another for ~0.5 s straight is the queue really
+	// running late; then catch up to the newest so latency can't build up.
+	if(this->ready_count > 1)
+		this->backlog_draws++;
+	else
+		this->backlog_draws = 0;
+	if(this->backlog_draws >= BACKLOG_DRAWS_MAX)
 	{
-		this->free_frames[this->free_count++] = this->ready_frames[this->ready_head];
-		this->ready_head = (this->ready_head + 1) % MAX_FRAME_COUNT;
-		this->ready_count--;
+		while(this->ready_count > 1)
+		{
+			this->free_frames[this->free_count++] = this->ready_frames[this->ready_head];
+			this->ready_head = (this->ready_head + 1) % MAX_FRAME_COUNT;
+			this->ready_count--;
+		}
+		this->backlog_draws = 0;
 	}
 	int idx = this->ready_frames[this->ready_head];
 	this->ready_head = (this->ready_head + 1) % MAX_FRAME_COUNT;
@@ -1435,8 +1446,8 @@ inline void IO::OpenGlDraw()
 	uint64_t t_draw = NowUs();
 	glClear(GL_COLOR_BUFFER_BIT);
 
-	// take the newest decoded frame: after a network burst older frames are
-	// skipped instead of queueing up and adding latency for the whole session
+	// one frame per refresh, in order; TakeNextFrame drops stale frames only
+	// when the queue stays behind (see there)
 	int frame_idx = this->TakeNextFrame();
 	bool upload = isFirst || frame_idx >= 0;
 	if (upload) {
