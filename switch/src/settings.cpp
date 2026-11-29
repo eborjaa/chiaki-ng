@@ -8,9 +8,12 @@
 #include <cstdio>
 #include <ctime>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 
 // Persist logs to the SD card so connection failures can be diagnosed
-// without nxlink. The previous run is kept as chiaki-ng.log.1.
+// without nxlink. The last three runs are kept as chiaki-ng.log.1 (newest) to .3,
+// so a run that froze the console survives a couple of restarts.
 #define CHIAKI_LOG_FILE "sdmc:/switch/chiaki-ng/chiaki-ng.log"
 static FILE *log_file = nullptr;
 static std::mutex log_file_mutex;
@@ -26,27 +29,33 @@ static void LogCbFile(ChiakiLogLevel level, const char *msg, void *user)
 		return;
 	time_t now = time(nullptr);
 
-	// A dead socket logs the same error every second forever; collapse repeats
-	// so the log stays readable (and the SD card stays quiet).
-	static std::string last_msg;
-	static time_t last_msg_time = 0;
-	static unsigned suppressed = 0;
-	if(msg == last_msg && now - last_msg_time < 60)
+	// A dead socket logs the same few errors several times a second, forever
+	// (after sleep: ~7 lines/s), which pushed earlier, useful lines out of the
+	// kept logs. Each distinct line is written at most once per REPEAT_WINDOW_S;
+	// the next time it is written it says how often it was skipped.
+	static const time_t REPEAT_WINDOW_S = 10;
+	struct Seen { time_t at; unsigned skipped; };
+	static std::unordered_map<std::string, Seen> seen;
+	unsigned skipped = 0;
+	time_t skipped_since = 0;
+	auto it = seen.find(msg);
+	if(it != seen.end())
 	{
-		suppressed++;
-		return;
+		if(now - it->second.at < REPEAT_WINDOW_S)
+		{
+			it->second.skipped++;
+			return;
+		}
+		skipped = it->second.skipped;
+		skipped_since = it->second.at;
+		it->second = Seen{now, 0};
 	}
-	if(suppressed > 0)
+	else
 	{
-		struct tm tm_prev;
-		localtime_r(&last_msg_time, &tm_prev);
-		char ts_prev[32];
-		strftime(ts_prev, sizeof(ts_prev), "%H:%M:%S", &tm_prev);
-		fprintf(log_file, "%s [W] previous message repeated %u more times\n", ts_prev, suppressed);
-		suppressed = 0;
+		if(seen.size() >= 512)
+			seen.clear();
+		seen.emplace(msg, Seen{now, 0});
 	}
-	last_msg = msg;
-	last_msg_time = now;
 
 	char c = '?';
 	switch(level)
@@ -61,11 +70,16 @@ static void LogCbFile(ChiakiLogLevel level, const char *msg, void *user)
 	localtime_r(&now, &tm_now);
 	char ts[32];
 	strftime(ts, sizeof(ts), "%H:%M:%S", &tm_now);
-	fprintf(log_file, "%s [%c] %s\n", ts, c, msg);
+	if(skipped > 0)
+		fprintf(log_file, "%s [%c] %s (repeated %u more times in the last %lld s)\n",
+			ts, c, msg, skipped, (long long)(now - skipped_since));
+	else
+		fprintf(log_file, "%s [%c] %s\n", ts, c, msg);
 	// flushing every line means a synchronous SD write per log line; only
-	// flush right away for errors (so crashes keep them), otherwise once a second
+	// flush right away for errors and warnings (so a crash or freeze keeps them,
+	// e.g. the HOME/sleep events), otherwise once a second
 	static time_t last_flush = 0;
-	if(level == CHIAKI_LOG_ERROR || now != last_flush)
+	if(level == CHIAKI_LOG_ERROR || level == CHIAKI_LOG_WARNING || now != last_flush)
 	{
 		fflush(log_file);
 		last_flush = now;
@@ -76,7 +90,9 @@ static void LogCbFile(ChiakiLogLevel level, const char *msg, void *user)
 Settings::Settings()
 {
 #if defined(__SWITCH__)
-	remove(CHIAKI_LOG_FILE ".1");
+	remove(CHIAKI_LOG_FILE ".3");
+	rename(CHIAKI_LOG_FILE ".2", CHIAKI_LOG_FILE ".3");
+	rename(CHIAKI_LOG_FILE ".1", CHIAKI_LOG_FILE ".2");
 	rename(CHIAKI_LOG_FILE, CHIAKI_LOG_FILE ".1");
 	log_file = fopen(CHIAKI_LOG_FILE, "w");
 	chiaki_log_init(&this->log, CHIAKI_LOG_ALL & ~CHIAKI_LOG_VERBOSE, LogCbFile, NULL);

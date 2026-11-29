@@ -361,8 +361,12 @@ void IO::DumpProgramError(GLuint prog, const char *func, const char *file, int l
 // chiaki's network thread: hand the frame to the decode thread and return
 bool IO::VideoCB(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
-	if(!this->decode_thread.joinable())
+	// read without touching decode_thread: StopDecoder may join it right now
+	int mode = this->decode_mode.load();
+	if(mode == DECODE_INLINE)
 		return DecodeFrame(buf, buf_size, frames_lost, frame_recovered);
+	if(mode == DECODE_STOPPED)
+		return true; // left the app: the session is going away, drop the frame
 
 	// a frame the decoder rejected: report it so chiaki doesn't use it as a
 	// reference and asks the console for recovery
@@ -418,6 +422,7 @@ void IO::StartDecoder()
 		this->decode_queue.clear();
 	}
 	this->decode_failed = false;
+	this->decode_mode = DECODE_THREAD;
 	this->decode_thread = std::thread(&IO::DecodeThreadFunc, this);
 }
 
@@ -427,6 +432,7 @@ void IO::StopDecoder()
 		return;
 	{
 		std::lock_guard<std::mutex> lock(this->decode_mtx);
+		this->decode_mode = DECODE_STOPPED;
 		this->decode_stop = true;
 		this->decode_queue.clear();
 	}

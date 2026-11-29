@@ -114,6 +114,10 @@ class HostInterface : public brls::List
 
 	public:
 		void Tick();
+		// UI thread, from the applet hook: the app is going to the HOME menu or
+		// the console is going to sleep. Ends the stream before the Switch
+		// freezes the app, so no video frame is half-decoded during sleep.
+		void LeaveApp();
 		HostInterface(Host *host);
 		~HostInterface();
 

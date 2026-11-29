@@ -32,6 +32,11 @@ using namespace brls::i18n::literals; // for _i18n
 	d_##dialog->open();                                                         \
 	brls::Logger::info("Dialog: {0}", r);
 
+// the host whose session is starting or streaming (UI thread only), and the
+// HOME/sleep hook + freeze catcher; see "HOME / sleep handling" below
+static HostInterface *session_owner = nullptr;
+static void InstallAppletHandling();
+
 HostInterface::HostInterface(Host *host)
 	: host(host)
 {
@@ -59,6 +64,7 @@ HostInterface::HostInterface(Host *host)
 
 	this->tick_task = new HostTickTask(this);
 	this->tick_task->start();
+	InstallAppletHandling();
 }
 
 HostInterface::~HostInterface()
@@ -72,6 +78,8 @@ HostInterface::~HostInterface()
 	if(this->prep_thread.joinable())
 		this->prep_thread.join();
 	Disconnect();
+	if(session_owner == this)
+		session_owner = nullptr;
 }
 
 void HostTickTask::run(retro_time_t currentTime)
@@ -103,6 +111,133 @@ static bool SwitchNetworkUp()
 #else
 	return true;
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// HOME / sleep handling and the freeze catcher
+//
+// The Switch freezes the whole app while the HOME menu is open or the console
+// sleeps. Sleeping with a frame half-way through the hardware video decoder
+// can hang the console on wake (two hard resets, Nov 2026), so the stream is
+// ended the moment the app is sent to the background. glfw keeps the app
+// running until it has handled the focus change, and applet hooks run inside
+// that handling on the UI thread, so the decoder is idle before the freeze.
+// Long-pressing HOME (quick settings) only puts an overlay on top: the stream
+// keeps going behind it.
+
+static std::atomic<bool> ui_streaming{false};   // arms the freeze catcher
+static std::atomic<uint64_t> ui_beats{0};       // bumped by every Tick
+#ifdef __SWITCH__
+static std::atomic<int> ui_focus{AppletFocusState_InFocus};
+// a stream whose screen loop stops this long (while the app is in front) is
+// a hang: close the app so Atmosphere writes a crash report with every
+// thread's stack, instead of leaving a frozen console that needs a hard reset
+static const int FREEZE_CATCH_S = 15;
+
+static const char *FocusName(int s)
+{
+	switch(s)
+	{
+		case AppletFocusState_InFocus: return "in the app";
+		case AppletFocusState_OutOfFocus: return "menu or overlay on top (app keeps running)";
+		case AppletFocusState_Background: return "HOME menu or sleep";
+		default: return "unknown";
+	}
+}
+
+static void AppletEventHook(AppletHookType hook, void *param)
+{
+	ChiakiLog *log = Settings::GetInstance()->GetLogger();
+	switch(hook)
+	{
+		case AppletHookType_OnFocusState:
+		{
+			int s = appletGetFocusState();
+			if(s == ui_focus.exchange(s))
+				break;
+			CHIAKI_LOGW(log, "App focus: %s", FocusName(s));
+			if(s == AppletFocusState_Background && session_owner)
+				session_owner->LeaveApp();
+			break;
+		}
+		case AppletHookType_OnResume:
+			CHIAKI_LOGW(log, "App resumed by the system");
+			break;
+		case AppletHookType_OnOperationMode:
+			CHIAKI_LOGI(log, "Switch is now %s",
+				appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
+			break;
+		case AppletHookType_OnPerformanceMode:
+			CHIAKI_LOGI(log, "Performance mode changed (%d)", (int)appletGetPerformanceMode());
+			break;
+		case AppletHookType_OnExitRequest:
+			CHIAKI_LOGI(log, "Close requested (HOME > Close software)");
+			break;
+		default:
+			break;
+	}
+}
+
+static void FreezeCatcher()
+{
+	ChiakiLog *log = Settings::GetInstance()->GetLogger();
+	uint64_t last = ui_beats;
+	int stuck = 0;
+	while(true)
+	{
+		// this thread is frozen with the rest of the app during HOME and
+		// sleep, so it only counts time the app actually ran
+		svcSleepThread(1000000000ULL);
+		uint64_t beats = ui_beats;
+		if(!ui_streaming || ui_focus != AppletFocusState_InFocus || beats != last)
+		{
+			last = beats;
+			stuck = 0;
+			continue;
+		}
+		if(++stuck < FREEZE_CATCH_S)
+			continue;
+		CHIAKI_LOGE(log, "Freeze catcher: the screen has been stuck for %d s during a stream. "
+			"Closing the app; the crash report is in atmosphere/crash_reports.", FREEZE_CATCH_S);
+		diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
+	}
+}
+#endif
+
+static void InstallAppletHandling()
+{
+#ifdef __SWITCH__
+	static bool installed = false;
+	if(installed)
+		return;
+	installed = true;
+	static AppletHookCookie cookie;
+	ui_focus = appletGetFocusState();
+	appletHook(&cookie, AppletEventHook, nullptr);
+	std::thread(FreezeCatcher).detach();
+#endif
+}
+
+void HostInterface::LeaveApp()
+{
+	if(this->conn_state != ConnState::Starting && this->conn_state != ConnState::Streaming)
+		return;
+	ui_streaming = false;
+	uint64_t t0 = NowMs();
+	if(this->conn_state == ConnState::Streaming)
+	{
+		// shown as the Disconnected message when the user comes back
+		if(this->watchdog_reason.empty())
+			this->watchdog_reason = "The stream ended when you left the app.";
+	}
+	else
+		this->cancel_requested = true; // still connecting: end it quietly
+	this->host->StopSession();
+	// waits for the frame being decoded, if any, so the hardware decoder is
+	// idle before the Switch freezes the app
+	this->io->StopDecoder();
+	CHIAKI_LOGW(this->log, "Left the app: stream stopped, video decoder idle after %llu ms",
+		(unsigned long long)(NowMs() - t0));
 }
 
 // ---------------------------------------------------------------------------
@@ -427,6 +562,7 @@ void HostInterface::StartSessionAfterPrep()
 {
 	SetStatus("Starting Remote Play");
 	this->conn_state = ConnState::Starting;
+	session_owner = this;
 	try
 	{
 		this->host->InitSession(this->io);
@@ -447,6 +583,13 @@ void HostInterface::Tick()
 {
 	// UI thread
 	uint64_t now = NowMs();
+	ui_beats++;
+	// shared by all hosts' ticks: logs once when the UI comes back from the
+	// HOME menu or sleep (or from being stuck), for the logs
+	static uint64_t last_tick_ms = 0;
+	if(last_tick_ms != 0 && now > last_tick_ms + 3000)
+		CHIAKI_LOGI(this->log, "UI was paused for %llu s", (unsigned long long)((now - last_tick_ms) / 1000));
+	last_tick_ms = now;
 
 	if(this->pending_register_connect.exchange(false))
 		Connect(nullptr);
@@ -520,6 +663,7 @@ void HostInterface::Tick()
 		else if(this->conn_state == ConnState::Starting)
 		{
 			this->conn_state = ConnState::Streaming;
+			ui_streaming = true;
 			this->retry_active = false;
 			this->show_countdown = false;
 			this->watch_start_ms = 0;
@@ -634,6 +778,9 @@ void HostInterface::HandleSessionClosed()
 	this->watchdog_reason.clear();
 	this->watch_start_ms = 0;
 	this->conn_state = ConnState::Idle;
+	ui_streaming = false;
+	if(session_owner == this)
+		session_owner = nullptr;
 
 	brls::Application::setMaximumFPS(60);
 
@@ -795,6 +942,7 @@ void HostInterface::Disconnect(std::function<void()> then)
 {
 	if(this->conn_state == ConnState::Streaming)
 		this->conn_state = ConnState::Idle;
+	ui_streaming = false; // FiniSession below may block the UI for a moment
 	this->host->StopSession();
 	if(this->stream_view_shown && then)
 	{

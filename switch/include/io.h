@@ -149,6 +149,11 @@ class IO
 		std::deque<DecodeJob> decode_queue;
 		bool decode_stop = false;
 		std::atomic<bool> decode_failed{false};
+		// how VideoCB handles a frame: no decode thread yet (decode inline),
+		// queue it for the thread, or drop it once StopDecoder ran (the
+		// session is ending, e.g. the user left the app mid-stream)
+		enum { DECODE_INLINE, DECODE_THREAD, DECODE_STOPPED };
+		std::atomic<int> decode_mode{DECODE_INLINE};
 		void DecodeThreadFunc();
 		bool DecodeFrame(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered);
 	public:
