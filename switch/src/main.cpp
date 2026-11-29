@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
+#include <cstdio>
+#include <exception>
+
 // chiaki modules
 #include <chiaki/discovery.h>
 #include <chiaki/log.h>
@@ -104,11 +107,35 @@ extern "C" void userAppExit()
 }
 #endif // __SWITCH__
 
+#ifdef __SWITCH__
+// An uncaught C++ exception (or a std::thread destroyed while joinable) ends
+// in std::terminate. The default handler returns straight to the homebrew
+// menu without cleanup, and threads left behind then crash hbmenu: the crash
+// report shows nothing of chiaki. Write the reason to the log and stop with a
+// real crash report of chiaki instead (all thread stacks, thrower included).
+static void TerminateHandler()
+{
+	char msg[256] = "Fatal: unhandled C++ error";
+	if(std::exception_ptr e = std::current_exception())
+	{
+		try { std::rethrow_exception(e); }
+		catch(const std::exception &ex) { snprintf(msg, sizeof(msg), "Fatal: unhandled C++ error: %s", ex.what()); }
+		catch(...) {}
+	}
+	ChiakiLogFatal(msg);
+	ChiakiLogFatal("Closing the app; the crash report is in atmosphere/crash_reports.");
+	diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 	// load chiaki lib
 	Settings *settings = Settings::GetInstance();
 	ChiakiLog *log = settings->GetLogger();
+#ifdef __SWITCH__
+	std::set_terminate(TerminateHandler);
+#endif
 
 	CHIAKI_LOGI(log, "Loading chaki lib");
 

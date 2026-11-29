@@ -178,16 +178,29 @@ static void AppletEventHook(AppletHookType hook, void *param)
 	}
 }
 
+// Joined on exit (UninstallAppletHandling). Never detach a thread here:
+// libnx has no pthread_detach (always ENOSYS), so std::thread::detach throws
+// and aborts the app; a thread left running after exit also crashes hbmenu
+// once the NRO's code is unloaded.
+static std::thread freeze_thread;
+static std::atomic<bool> freeze_stop{false};
+static AppletHookCookie applet_cookie;
+static bool applet_installed = false;
+
 static void FreezeCatcher()
 {
 	ChiakiLog *log = Settings::GetInstance()->GetLogger();
 	uint64_t last = ui_beats;
 	int stuck = 0;
-	while(true)
+	while(!freeze_stop)
 	{
-		// this thread is frozen with the rest of the app during HOME and
-		// sleep, so it only counts time the app actually ran
-		svcSleepThread(1000000000ULL);
+		// one check per second, in short naps so exit doesn't wait. This
+		// thread is frozen with the rest of the app during HOME and sleep,
+		// so it only counts time the app actually ran.
+		for(int i = 0; i < 10 && !freeze_stop; i++)
+			svcSleepThread(100000000ULL);
+		if(freeze_stop)
+			break;
 		uint64_t beats = ui_beats;
 		if(!ui_streaming || ui_focus != AppletFocusState_InFocus || beats != last)
 		{
@@ -207,14 +220,36 @@ static void FreezeCatcher()
 static void InstallAppletHandling()
 {
 #ifdef __SWITCH__
-	static bool installed = false;
-	if(installed)
+	if(applet_installed)
 		return;
-	installed = true;
-	static AppletHookCookie cookie;
+	applet_installed = true;
 	ui_focus = appletGetFocusState();
-	appletHook(&cookie, AppletEventHook, nullptr);
-	std::thread(FreezeCatcher).detach();
+	appletHook(&applet_cookie, AppletEventHook, nullptr);
+	try
+	{
+		freeze_stop = false;
+		freeze_thread = std::thread(FreezeCatcher);
+	}
+	catch(const std::exception &e)
+	{
+		// the app works without it, it just can't recover from a hang
+		CHIAKI_LOGE(Settings::GetInstance()->GetLogger(), "Freeze catcher not started: %s", e.what());
+	}
+#endif
+}
+
+// UI thread, after the main loop ended (all HostInterfaces are gone)
+static void UninstallAppletHandling()
+{
+#ifdef __SWITCH__
+	if(!applet_installed)
+		return;
+	applet_installed = false;
+	appletUnhook(&applet_cookie);
+	session_owner = nullptr;
+	freeze_stop = true;
+	if(freeze_thread.joinable())
+		freeze_thread.join();
 #endif
 }
 
@@ -573,6 +608,8 @@ void HostInterface::StartSessionAfterPrep()
 		CHIAKI_LOGE(this->log, "Connect failed: %s", e.what());
 		this->host->FiniSession();
 		this->conn_state = ConnState::Idle;
+		if(session_owner == this)
+			session_owner = nullptr;
 		CloseConnectingDialog([this, e]() {
 			ShowError("Couldn't connect", std::string("Internal error: ") + e.what());
 		});
@@ -1069,7 +1106,9 @@ bool MainApplication::Load()
 
 	while (brls::Application::mainLoop()) {
 	}
-	
+	// stop the freeze catcher thread before the app's code is unloaded
+	UninstallAppletHandling();
+
 	return true;
 }
 

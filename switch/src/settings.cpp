@@ -31,31 +31,28 @@ static void LogCbFile(ChiakiLogLevel level, const char *msg, void *user)
 
 	// A dead socket logs the same few errors several times a second, forever
 	// (after sleep: ~7 lines/s), which pushed earlier, useful lines out of the
-	// kept logs. Each distinct line is written at most once per REPEAT_WINDOW_S;
-	// the next time it is written it says how often it was skipped.
+	// kept logs. Any line is written up to REPEAT_MAX times per REPEAT_WINDOW_S
+	// (so normal repeats like a retry every 5 s stay visible); further copies
+	// are only counted, and the next copy written says how many were skipped.
 	static const time_t REPEAT_WINDOW_S = 10;
-	struct Seen { time_t at; unsigned skipped; };
+	static const unsigned REPEAT_MAX = 3;
+	struct Seen { time_t window_start; unsigned count; unsigned skipped; };
 	static std::unordered_map<std::string, Seen> seen;
+	if(seen.size() >= 512 && seen.find(msg) == seen.end())
+		seen.clear();
+	Seen &entry = seen[msg]; // new entries start at {0, 0, 0}
 	unsigned skipped = 0;
-	time_t skipped_since = 0;
-	auto it = seen.find(msg);
-	if(it != seen.end())
+	if(now - entry.window_start >= REPEAT_WINDOW_S)
 	{
-		if(now - it->second.at < REPEAT_WINDOW_S)
-		{
-			it->second.skipped++;
-			return;
-		}
-		skipped = it->second.skipped;
-		skipped_since = it->second.at;
-		it->second = Seen{now, 0};
+		skipped = entry.skipped;
+		entry = Seen{now, 0, 0};
 	}
-	else
+	if(entry.count >= REPEAT_MAX)
 	{
-		if(seen.size() >= 512)
-			seen.clear();
-		seen.emplace(msg, Seen{now, 0});
+		entry.skipped++;
+		return;
 	}
+	entry.count++;
 
 	char c = '?';
 	switch(level)
@@ -71,8 +68,7 @@ static void LogCbFile(ChiakiLogLevel level, const char *msg, void *user)
 	char ts[32];
 	strftime(ts, sizeof(ts), "%H:%M:%S", &tm_now);
 	if(skipped > 0)
-		fprintf(log_file, "%s [%c] %s (repeated %u more times in the last %lld s)\n",
-			ts, c, msg, skipped, (long long)(now - skipped_since));
+		fprintf(log_file, "%s [%c] %s (%u more like this were skipped before)\n", ts, c, msg, skipped);
 	else
 		fprintf(log_file, "%s [%c] %s\n", ts, c, msg);
 	// flushing every line means a synchronous SD write per log line; only
@@ -84,6 +80,21 @@ static void LogCbFile(ChiakiLogLevel level, const char *msg, void *user)
 		fflush(log_file);
 		last_flush = now;
 	}
+}
+
+// Last words before the app aborts (terminate handler in main.cpp). Takes no
+// lock: the thread that is failing may be holding log_file_mutex.
+void ChiakiLogFatal(const char *msg)
+{
+	if(!log_file)
+		return;
+	time_t now = time(nullptr);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	char ts[32];
+	strftime(ts, sizeof(ts), "%H:%M:%S", &tm_now);
+	fprintf(log_file, "%s [E] %s\n", ts, msg);
+	fflush(log_file);
 }
 #endif
 

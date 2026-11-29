@@ -17,6 +17,12 @@ typedef enum {
 // mutual host and settings
 class Host;
 
+#ifdef __SWITCH__
+// write one error line to the SD log right away, without taking the log lock
+// (for the terminate handler: the failing thread may hold it)
+void ChiakiLogFatal(const char *msg);
+#endif
+
 class Settings
 {
 	protected:
